@@ -4,10 +4,11 @@ from contextlib import nullcontext
 import json
 import sys
 
-from .data import encode_samples,read_samples
+from .data import encode_samples,read_records,read_samples
 from .fixtures import demo,generate
 from .metrics import report
 from .train import Model,read_checkpoint,score,step,write_checkpoint
+from .versions import VersionStore
 
 
 def display(value):
@@ -37,6 +38,9 @@ def main():
             command.add_argument("--workers",type=int,default=1)
             command.add_argument("--rate",type=float,default=0.05)
             command.add_argument("--save")
+            command.add_argument("--select",action="append",metavar="VERSION",
+                                 help="train on this published version id (repeatable); "
+                                      "defaults to every base sample")
     args=parser.parse_args()
     try:
         if args.command=="fixture":
@@ -48,7 +52,14 @@ def main():
             raise ValueError("chunk must be positive")
         source=nullcontext(sys.stdin.buffer) if args.dataset=="-" else open(args.dataset,"rb")
         with source as stream:
-            rows=read_samples(stream,chunk_size=args.chunk)
+            if args.command=="train":
+                store=VersionStore()
+                for record in read_records(stream,chunk_size=args.chunk):
+                    store.add(record)
+                selected=args.select if args.select else store.base_ids()
+                rows=tuple(store.materialize(version) for version in selected)
+            else:
+                rows=read_samples(stream,chunk_size=args.chunk)
             if args.command=="inspect":
                 for row in rows:
                     display({"id":row.key,"frames":len(row.frames),"labels":list(row.labels),
@@ -63,14 +74,18 @@ def main():
             else:
                 if args.epochs<1:
                     raise ValueError("epochs must be positive")
-                rows=tuple(rows)
                 reports=[]
                 for _ in range(args.epochs):
                     model,metrics=step(model,rows,args.workers,args.rate)
                     reports.append({"iteration":model.iteration,**metrics})
                     if args.save:
                         write_checkpoint(args.save,model)
-                display({"steps":reports,"weights":model.weights,"velocity":model.velocity})
+                output={"steps":reports,"weights":model.weights,"velocity":model.velocity}
+                if args.select:
+                    output["versions"]=list(selected)
+                if store.rejected:
+                    output["rejected"]=store.rejected
+                display(output)
     except (ValueError,OSError,OverflowError,RuntimeError) as exc:
         print(str(exc),file=sys.stderr)
         raise SystemExit(2) from exc

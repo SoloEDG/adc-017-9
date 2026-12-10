@@ -18,6 +18,31 @@ class Sample:
     labels: tuple[int, ...]
     weight: float = 1.0
     cohort: str = "all"
+    evidence: tuple[tuple[int, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class Edit:
+    """One contiguous splice: delete ``delete`` frames at ``at`` and insert ``frames`` there."""
+
+    at: int
+    delete: int
+    frames: tuple[tuple[float, ...], ...]
+
+
+@dataclass(frozen=True)
+class Revision:
+    """A local edit against a published parent version of a sample.
+
+    ``relabel`` pairs occurrence identities (indexes into the base label
+    sequence) with a new symbol, or None to withdraw the label.
+    """
+
+    rev_id: str
+    sample: str
+    parent: str
+    ops: tuple[Edit, ...]
+    relabel: tuple[tuple[int, "int | None"], ...]
 
 
 class SampleError(ValueError):
@@ -59,10 +84,47 @@ def _name(value, field):
     return value
 
 
+def _frames(value, field):
+    if not isinstance(value, list):
+        raise ValueError(f"{field} must be an array")
+    width = None
+    frames = []
+    for row in value:
+        if not isinstance(row, list) or not row:
+            raise ValueError("each frame must be a nonempty array")
+        if width is None:
+            width = len(row)
+        if len(row) != width:
+            raise ValueError("frames must have the same width within a record")
+        frames.append(tuple(_number(cell, "frame value") for cell in row))
+    return tuple(frames)
+
+
+def _evidence(record, labels, frame_count):
+    raw = record.get("evidence")
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("evidence must be an array")
+    spans = []
+    for span in raw:
+        if not isinstance(span, list) or len(span) != 2:
+            raise ValueError("each evidence span must be a [start, end] pair")
+        start, end = span
+        if type(start) is not int or type(end) is not int or not 0 <= start < end <= frame_count:
+            raise ValueError("evidence spans must be integer [start, end) pairs within the frame range")
+        if spans and start < spans[-1][1]:
+            raise ValueError("evidence spans must be ordered and non-overlapping")
+        spans.append((start, end))
+    if len(spans) != len(labels):
+        raise ValueError("evidence must provide one span per label")
+    return tuple(spans)
+
+
 def _sample(record):
     if not isinstance(record, dict):
         raise ValueError("expected a JSON object")
-    unknown = record.keys() - {"id", "frames", "labels", "weight", "cohort"}
+    unknown = record.keys() - {"id", "frames", "labels", "weight", "cohort", "evidence"}
     if unknown:
         raise ValueError(f"unknown field {min(unknown)!r}")
 
@@ -72,24 +134,56 @@ def _sample(record):
     if weight <= 0:
         raise ValueError("weight must be positive")
 
-    raw_frames = record.get("frames")
-    if not isinstance(raw_frames, list):
-        raise ValueError("frames must be an array")
-    width = None
-    frames = []
-    for row in raw_frames:
-        if not isinstance(row, list) or not row:
-            raise ValueError("each frame must be a nonempty array")
-        if width is None:
-            width = len(row)
-        if len(row) != width:
-            raise ValueError("frames must have the same width within a record")
-        frames.append(tuple(_number(value, "frame value") for value in row))
+    frames = _frames(record.get("frames"), "frames")
 
     labels = record.get("labels")
     if not isinstance(labels, list) or any(type(label) is not int or label <= 0 for label in labels):
         raise ValueError("labels must be an array of positive integers")
-    return Sample(key, tuple(frames), tuple(labels), weight, cohort)
+    evidence = _evidence(record, labels, len(frames))
+    return Sample(key, frames, tuple(labels), weight, cohort, evidence)
+
+
+def _revision(record):
+    if not isinstance(record, dict):
+        raise ValueError("expected a JSON object")
+    unknown = record.keys() - {"rev", "sample", "parent", "ops", "relabel"}
+    if unknown:
+        raise ValueError(f"unknown field {min(unknown)!r}")
+
+    rev_id = _name(record.get("rev"), "rev")
+    sample = _name(record.get("sample"), "sample")
+    parent = _name(record.get("parent"), "parent")
+
+    raw_ops = record.get("ops", [])
+    if not isinstance(raw_ops, list):
+        raise ValueError("ops must be an array")
+    ops = []
+    for raw in raw_ops:
+        if not isinstance(raw, dict):
+            raise ValueError("each op must be an object")
+        unknown = raw.keys() - {"at", "del", "frames"}
+        if unknown:
+            raise ValueError(f"unknown op field {min(unknown)!r}")
+        at = raw.get("at")
+        delete = raw.get("del", 0)
+        if type(at) is not int or at < 0:
+            raise ValueError("op at must be a nonnegative integer")
+        if type(delete) is not int or delete < 0:
+            raise ValueError("op del must be a nonnegative integer")
+        ops.append(Edit(at, delete, _frames(raw.get("frames", []), "frames")))
+
+    raw_relabel = record.get("relabel", {})
+    if not isinstance(raw_relabel, dict):
+        raise ValueError("relabel must be an object")
+    relabel = []
+    for key, value in raw_relabel.items():
+        if not key.isascii() or not key.isdecimal() or str(int(key)) != key:
+            raise ValueError("relabel keys must be canonical occurrence indexes")
+        if not (value is None or (type(value) is int and value > 0)):
+            raise ValueError("relabel values must be positive integers or null")
+        relabel.append((int(key), value))
+    relabel.sort()
+    return Revision(rev_id, sample, parent, tuple(ops), tuple(relabel))
 
 
 def _decode_record(line, offset, seen):
@@ -101,26 +195,30 @@ def _decode_record(line, offset, seen):
     except UnicodeDecodeError as exc:
         raise SampleError(offset + exc.start, "invalid UTF-8") from exc
     try:
-        sample = _sample(json.loads(source, object_pairs_hook=_unique_object))
+        record = json.loads(source, object_pairs_hook=_unique_object)
+        item = _revision(record) if isinstance(record, dict) and "rev" in record else _sample(record)
     except json.JSONDecodeError as exc:
         position = len(source[:exc.pos].encode("utf-8"))
         raise SampleError(offset + position, exc.msg) from exc
     except (ValueError, RecursionError) as exc:
         raise SampleError(offset, str(exc)) from exc
 
-    if sample.key in seen:
-        raise SampleError(offset, f"duplicate sample id {sample.key!r}")
-    seen.add(sample.key)
-    return sample
+    kind = "revision" if isinstance(item, Revision) else "sample"
+    identity = item.rev_id if isinstance(item, Revision) else item.key
+    if identity in seen:
+        raise SampleError(offset, f"duplicate {kind} id {identity!r}")
+    seen.add(identity)
+    return item
 
 
-def read_samples(
+def read_records(
     binary_stream: BinaryIO, chunk_size: int = 4096, max_record: int = DEFAULT_MAX_RECORD
-) -> Iterator[Sample]:
+) -> "Iterator[Sample | Revision]":
     """Read UTF-8 records separated by LF or CRLF, with an optional final newline.
 
-    The size limit excludes line endings. Schema and identity errors point to
-    the start of the record. Syntax and UTF-8 errors point into the record.
+    Yields base samples and revisions in stream order. The size limit excludes
+    line endings. Schema and identity errors point to the start of the record.
+    Syntax and UTF-8 errors point into the record.
     """
     if type(chunk_size) is not int or chunk_size <= 0:
         raise ValueError("chunk_size must be a positive integer")
@@ -159,17 +257,42 @@ def read_samples(
         yield _decode_record(pending, offset, seen)
 
 
-def encode_samples(samples: Iterable[Sample]) -> bytes:
-    """Encode samples as compact UTF-8 NDJSON with sorted object keys."""
+def read_samples(
+    binary_stream: BinaryIO, chunk_size: int = 4096, max_record: int = DEFAULT_MAX_RECORD
+) -> Iterator[Sample]:
+    """Read only the base samples of a record stream, skipping revisions."""
+    for record in read_records(binary_stream, chunk_size, max_record):
+        if isinstance(record, Sample):
+            yield record
+
+
+def encode_records(records: "Iterable[Sample | Revision]") -> bytes:
+    """Encode samples and revisions as compact UTF-8 NDJSON with sorted object keys."""
     lines = []
-    for sample in samples:
-        record = {
-            "id": sample.key,
-            "frames": sample.frames,
-            "labels": sample.labels,
-            "weight": sample.weight,
-            "cohort": sample.cohort,
-        }
+    for item in records:
+        if isinstance(item, Revision):
+            record = {
+                "rev": item.rev_id,
+                "sample": item.sample,
+                "parent": item.parent,
+                "ops": [{"at": op.at, "del": op.delete, "frames": op.frames} for op in item.ops],
+                "relabel": {str(occ): label for occ, label in item.relabel},
+            }
+        else:
+            record = {
+                "id": item.key,
+                "frames": item.frames,
+                "labels": item.labels,
+                "weight": item.weight,
+                "cohort": item.cohort,
+            }
+            if item.evidence:
+                record["evidence"] = [list(span) for span in item.evidence]
         line = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
         lines.append(line + "\n")
     return "".join(lines).encode("utf-8")
+
+
+def encode_samples(samples: Iterable[Sample]) -> bytes:
+    """Encode samples as compact UTF-8 NDJSON with sorted object keys."""
+    return encode_records(samples)

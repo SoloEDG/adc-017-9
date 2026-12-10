@@ -12,7 +12,7 @@ else
 endif
 LIB := build/libctc.$(SUFFIX)
 
-.PHONY: check bench sanitize
+.PHONY: check bench sanitize versioncheck
 $(LIB): native/ctc.cpp native/ctc.h
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -fPIC -shared native/ctc.cpp -o $@
@@ -20,6 +20,8 @@ check: $(LIB)
 	$(PYTHON) -m unittest discover -s tests -v
 bench: $(LIB)
 	$(PYTHON) benchmark.py
+versioncheck: $(LIB)
+	$(PYTHON) versioncheck.py
 sanitize:
 	mkdir -p build
 	$(CXX) -std=c++20 -O1 -g -Wall -Wextra -Wpedantic -fsanitize=address,undefined -fPIC -shared native/ctc.cpp -o build/libctc-sanitize.$(SUFFIX)
